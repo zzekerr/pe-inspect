@@ -1,0 +1,8 @@
+[package]
+name = "pe-inspect"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Inspect Windows PE headers, sections, and imports from the command line."
+
+[dependencies]

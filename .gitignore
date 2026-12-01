@@ -1,0 +1,4 @@
+/target/
+/pe-inspect.exe
+/demo/*.exe
+/demo/*.obj

@@ -190,6 +190,8 @@ pub struct Image<'a> {
     pub sections: Vec<Section<'a>>,
     pub imports: Vec<Dll<'a>>,
     pub delay_imports: Vec<Dll<'a>>,
+    pub import_error: Option<&'static str>,
+    pub delay_import_error: Option<&'static str>,
     characteristics: u16,
     header_size: usize,
     directories: &'a [[u8; 8]],
@@ -255,6 +257,8 @@ impl<'a> Image<'a> {
             sections,
             imports: Vec::new(),
             delay_imports: Vec::new(),
+            import_error: None,
+            delay_import_error: None,
         })
     }
 
@@ -271,22 +275,31 @@ impl<'a> Image<'a> {
         };
         let mut remaining = MAX_SYMBOLS;
         if let Some(entry) = self.directories.get(IMPORT_DIRECTORY) {
-            self.imports = self.read_imports(
+            match self.read_imports(
                 &mut rvas,
                 u32_at(entry, 0)?,
                 u32_at(entry, 4)?,
                 &mut remaining,
-            )?;
+            ) {
+                Ok(imports) => self.imports = imports,
+                Err(error) => self.import_error = Some(error),
+            }
         }
         if let Some(entry) = self.directories.get(DELAY_IMPORT_DIRECTORY) {
-            self.delay_imports = self.read_delay_imports(
+            match self.read_delay_imports(
                 &mut rvas,
                 u32_at(entry, 0)?,
                 u32_at(entry, 4)?,
                 &mut remaining,
-            )?;
+            ) {
+                Ok(imports) => self.delay_imports = imports,
+                Err(error) => self.delay_import_error = Some(error),
+            }
         }
-        Ok(())
+        match self.import_error.or(self.delay_import_error) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn kind(&self) -> &'static str {

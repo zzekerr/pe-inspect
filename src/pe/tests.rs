@@ -392,3 +392,20 @@ fn bad_ordinal() {
         "bad import ordinal"
     );
 }
+
+#[test]
+fn bad_imports() {
+    let mut bytes = with_delay_imports(Format::Pe32Plus, false);
+    put(&mut bytes, RAW + 12, (RVA + 0x200).to_le_bytes());
+    let mut image = Image::parse(&bytes, false).unwrap();
+    assert_eq!(
+        image.load_imports(&|_, offset, size, within| {
+            super::span(&bytes, offset + within, size - within)
+        }),
+        Err("RVA points past the section data")
+    );
+    assert_eq!(image.import_error, Some("RVA points past the section data"));
+    assert!(image.imports.is_empty());
+    assert_eq!(image.delay_import_error, None);
+    assert_eq!(image.delay_imports[0].name, b"USER32.dll");
+}

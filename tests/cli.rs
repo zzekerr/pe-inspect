@@ -82,3 +82,57 @@ fn invalid_jobs() {
         assert!(stderr.contains("needs a number greater than 0"));
     }
 }
+
+#[cfg(windows)]
+fn broken_exe() -> std::path::PathBuf {
+    use std::path::Path;
+
+    let mut bytes = std::fs::read(EXE).unwrap();
+    let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let optional = pe + 24;
+    let directories = match u16::from_le_bytes(bytes[optional..optional + 2].try_into().unwrap()) {
+        0x10b => optional + 96,
+        0x20b => optional + 112,
+        magic => panic!("unexpected magic {magic:#x}"),
+    };
+    let import = directories + 8;
+    assert_ne!(bytes[import..import + 8], [0; 8]);
+    bytes[import..import + 4].copy_from_slice(&0xffff_0000_u32.to_le_bytes());
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("broken.exe");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[cfg(windows)]
+#[test]
+fn partial_report() {
+    let broken = broken_exe();
+    let error = "imports: RVA is not inside any section";
+
+    let result = Command::new(EXE).arg("-a").arg(&broken).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.starts_with("Format"));
+    assert!(stdout.contains("\nSections ("));
+    assert!(!stdout.contains("Imports ("));
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(stderr.trim_end(), format!("pe-inspect: {error}"));
+
+    let result = Command::new(EXE).arg("-i").arg(&broken).output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8(result.stderr).unwrap().contains(error));
+
+    let result = Command::new(EXE)
+        .args(["-H", "-i", "-j", "2"])
+        .arg(&broken)
+        .arg(&broken)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let heading = format!("== {} ==\n\nFormat", broken.display());
+    assert_eq!(stdout.matches(&heading).count(), 2);
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(stderr.matches(error).count(), 2);
+}

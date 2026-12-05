@@ -61,6 +61,7 @@ enum Command {
 
 enum InspectError {
     Input(Box<dyn Error>),
+    Partial(String),
     Output(io::Error),
 }
 
@@ -178,6 +179,8 @@ impl<W: Write> ReportOutput<W> {
     }
 
     fn input_error(&mut self, path: &Path, error: impl std::fmt::Display) {
+        // erro depois do relatório
+        let _ = self.out.flush();
         if self.batch {
             eprintln!("pe-inspect: {}: {error}", path.display());
         } else {
@@ -196,6 +199,10 @@ impl<W: Write> ReportOutput<W> {
                 self.input_error(path, error);
                 Ok(())
             }
+            Err(InspectError::Partial(error)) => {
+                self.input_error(path, error);
+                Ok(())
+            }
             Err(InspectError::Output(error)) => Err(error),
         }
     }
@@ -203,12 +210,12 @@ impl<W: Write> ReportOutput<W> {
     fn receive(&mut self, path: &Path, receiver: &Receiver<WorkerMessage>) -> io::Result<()> {
         let mut started = false;
         loop {
-            let (bytes, finished) = match receiver
+            let (bytes, finished, partial) = match receiver
                 .recv()
                 .map_err(|_| io::Error::other("worker thread died"))?
             {
-                WorkerMessage::Chunk(bytes) => (bytes, false),
-                WorkerMessage::Finished(bytes) => (bytes, true),
+                WorkerMessage::Chunk(bytes) => (bytes, false, None),
+                WorkerMessage::Finished(bytes, partial) => (bytes, true, partial),
                 WorkerMessage::InputError(error) => {
                     self.input_error(path, error);
                     return Ok(());
@@ -219,6 +226,9 @@ impl<W: Write> ReportOutput<W> {
                 started = true;
             }
             self.out.write_all(&bytes)?;
+            if let Some(error) = partial {
+                self.input_error(path, error);
+            }
             if finished {
                 return Ok(());
             }
@@ -268,7 +278,7 @@ fn inspect_paths(
 
 enum WorkerMessage {
     Chunk(Vec<u8>),
-    Finished(Vec<u8>),
+    Finished(Vec<u8>, Option<String>),
     InputError(String),
 }
 
@@ -283,9 +293,9 @@ fn worker_reports<'a>(
             print_report(&mut output, image, report)
         });
         let message = match result {
-            Ok(()) => {
-                let (_, pending) = output.into_parts();
-                WorkerMessage::Finished(pending.expect("worker report writer panicked"))
+            Ok(()) => WorkerMessage::Finished(pending(output), None),
+            Err(InspectError::Partial(error)) => {
+                WorkerMessage::Finished(pending(output), Some(error))
             }
             Err(InspectError::Input(error)) => WorkerMessage::InputError(error.to_string()),
             Err(InspectError::Output(_)) => break,
@@ -294,6 +304,11 @@ fn worker_reports<'a>(
             break;
         }
     }
+}
+
+fn pending(output: io::BufWriter<ChannelWriter>) -> Vec<u8> {
+    let (_, pending) = output.into_parts();
+    pending.expect("worker report writer panicked")
 }
 
 struct ChannelWriter<'a>(&'a SyncSender<WorkerMessage>);
@@ -340,11 +355,32 @@ fn inspect_file(
         .imports
         .then(|| FileRegions::new(file, image.sections.len() + 1, REGION_CACHE_LIMIT));
     if let Some(regions) = &regions {
-        image
-            .load_imports(&|index, offset, len, within| regions.read(index, offset, len, within))
-            .map_err(InspectError::input)?;
+        let _ = image
+            .load_imports(&|index, offset, len, within| regions.read(index, offset, len, within));
     }
-    emit(&image).map_err(InspectError::Output)
+    let Some(error) = import_errors(&image) else {
+        return emit(&image).map_err(InspectError::Output);
+    };
+    if !report.headers && !report.sections && !has_delay_imports(&image) {
+        return Err(InspectError::input(error));
+    }
+    emit(&image).map_err(InspectError::Output)?;
+    Err(InspectError::Partial(error))
+}
+
+fn import_errors(image: &pe::Image<'_>) -> Option<String> {
+    let errors: Vec<_> = [
+        ("imports", image.import_error),
+        ("delay-load imports", image.delay_import_error),
+    ]
+    .into_iter()
+    .filter_map(|(table, error)| Some(format!("{table}: {}", error?)))
+    .collect();
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+fn has_delay_imports(image: &pe::Image<'_>) -> bool {
+    image.delay_import_error.is_none() && !image.delay_imports.is_empty()
 }
 
 type CachedBlocks = Box<[OnceCell<Vec<u8>>]>;
@@ -449,12 +485,18 @@ fn print_report(out: &mut impl Write, image: &pe::Image<'_>, report: Report) -> 
         print_sections(out, &image.sections)?;
     }
     if report.imports {
-        if report.headers || report.sections {
-            writeln!(out)?;
+        let mut gap = report.headers || report.sections;
+        if image.import_error.is_none() {
+            if gap {
+                writeln!(out)?;
+            }
+            print_imports(out, "Imports", &image.imports)?;
+            gap = true;
         }
-        print_imports(out, "Imports", &image.imports)?;
-        if !image.delay_imports.is_empty() {
-            writeln!(out)?;
+        if has_delay_imports(image) {
+            if gap {
+                writeln!(out)?;
+            }
             print_imports(out, "Delay-load imports", &image.delay_imports)?;
         }
     }

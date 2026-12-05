@@ -23,6 +23,8 @@ pe-inspect.exe -i "%SystemRoot%\System32\where.exe" "%SystemRoot%\System32\kerne
 
 If one of the files fails, the error goes to stderr, the rest keeps going and the exit code is `1` at the end.
 
+If just the imports are broken, it still prints the headers and sections, and the import error goes to stderr.
+
 ### Options
 
 | Option | What it shows |

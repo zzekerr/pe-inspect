@@ -1,6 +1,6 @@
 # pe-inspect
 
-Small CLI tool to look inside Windows `.exe` / `.dll` files: architecture, image base, entry point, sections and imports (by name or ordinal, including delay-load). Works with PE32 and PE32+ and only uses the Rust standard library, no crates.
+Small CLI tool to look inside Windows `.exe` / `.dll` files: architecture, image base, entry point, sections, imports (by name or ordinal, including delay-load) and exports. Works with PE32 and PE32+ and only uses the Rust standard library, no crates.
 
 I got tired of opening the Developer Command Prompt every time I wanted to check what an exe imports, so I made my own. It's a single small exe and it doesn't choke on broken or weird files (there's a bunch of tests for that). `dumpbin` does way more, but this is what I actually use.
 
@@ -23,7 +23,7 @@ pe-inspect.exe -i "%SystemRoot%\System32\where.exe" "%SystemRoot%\System32\kerne
 
 If one of the files fails, the error goes to stderr, the rest keeps going and the exit code is `1` at the end.
 
-If just the imports are broken, it still prints the headers and sections, and the import error goes to stderr.
+If just the imports or exports are broken, it still prints the rest, and the error goes to stderr.
 
 ### Options
 
@@ -33,6 +33,7 @@ If just the imports are broken, it still prints the headers and sections, and th
 | `-H`, `--headers` | Format, architecture, image base, entry point |
 | `-s`, `--sections` | Section table (RVA, offsets, sizes, R/W/X) |
 | `-i`, `--imports` | Imports and delay-load imports |
+| `-e`, `--exports` | Exported functions (ordinal, RVA, name, forwarder) |
 | `-j <n>`, `--jobs <n>` | Number of threads for batches |
 | `-h`, `--help` | Help |
 | `-V`, `--version` | Version |
@@ -40,7 +41,7 @@ If just the imports are broken, it still prints the headers and sections, and th
 
 ### Threads
 
-With a lot of files the tool splits the work between threads. By default it only does that when it's worth it: 8+ files with `-i` (up to 4 threads, or 8 threads with 20+ files), or 32+ files without imports. `-j 1` forces it to run sequentially.
+With a lot of files the tool splits the work between threads. By default it only does that when it's worth it: 8+ files with `-i` or `-e` (up to 4 threads, or 8 threads with 20+ files), or 32+ files otherwise. `-j 1` forces it to run sequentially.
 
 Quick numbers on my machine (20 logical CPUs, `-i`, output to `NUL`, median of a bunch of runs):
 

@@ -6,6 +6,8 @@ pub const DOS_HEADER_SIZE: usize = 0x40;
 pub const PE_PREFIX_SIZE: usize = 4 + COFF_HEADER_SIZE;
 const IMPORT_DESCRIPTOR_SIZE: usize = 20;
 const DELAY_DESCRIPTOR_SIZE: usize = 32;
+const EXPORT_DIRECTORY_SIZE: usize = 40;
+const EXPORT_DIRECTORY: usize = 0;
 const IMPORT_DIRECTORY: usize = 1;
 const DELAY_IMPORT_DIRECTORY: usize = 13;
 // o loader do windows não aceita mais que 96 seções
@@ -33,7 +35,36 @@ struct RvaReader<'layout, 'data> {
     window: RegionBytes<'data>,
 }
 
-impl<'data> RvaReader<'_, 'data> {
+impl<'layout, 'data> RvaReader<'layout, 'data> {
+    fn new(
+        sections: &'layout [Section<'data>],
+        header_size: usize,
+        read: &'layout ReadRegion<'data>,
+    ) -> Self {
+        Self {
+            sections,
+            header_size,
+            read,
+            start: 0,
+            window: RegionBytes {
+                bytes: &[],
+                remaining: 0,
+            },
+        }
+    }
+
+    fn u16_at(&mut self, rva: u32) -> ParseResult<u16> {
+        u16_at(self.data_at(rva, 2)?.bytes, 0)
+    }
+
+    fn u32_at(&mut self, rva: u32) -> ParseResult<u32> {
+        u32_at(self.data_at(rva, 4)?.bytes, 0)
+    }
+
+    fn name_at(&mut self, rva: u32) -> ParseResult<&'data [u8]> {
+        c_string(self.data_at(rva, MAX_NAME_LEN + 1)?.bytes)
+    }
+
     // pega um RVA e acha onde ele tá no arquivo
     // offset no arquivo = section.raw_offset + (rva - section.rva)
     fn data_at(&mut self, rva: u32, len: usize) -> ParseResult<RegionBytes<'data>> {
@@ -181,6 +212,14 @@ pub struct Dll<'a> {
     pub symbols: Vec<Import<'a>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Export<'a> {
+    pub ordinal: u32,
+    pub rva: u32,
+    pub name: Option<&'a [u8]>,
+    pub forward: Option<&'a [u8]>,
+}
+
 #[derive(Debug)]
 pub struct Image<'a> {
     pub format: Format,
@@ -192,6 +231,9 @@ pub struct Image<'a> {
     pub delay_imports: Vec<Dll<'a>>,
     pub import_error: Option<&'static str>,
     pub delay_import_error: Option<&'static str>,
+    pub export_name: &'a [u8],
+    pub exports: Vec<Export<'a>>,
+    pub export_error: Option<&'static str>,
     characteristics: u16,
     header_size: usize,
     directories: &'a [[u8; 8]],
@@ -204,9 +246,9 @@ impl<'a> Image<'a> {
         let pe = bytes.get(offset..).ok_or("bad PE header offset")?;
         let mut image = Self::parse_headers(pe, offset, bytes.len() as u64)?;
         if include_imports {
-            image.load_imports(&|_, offset, size, within| {
-                span(bytes, offset + within, size - within)
-            })?;
+            let read = |_, offset, size, within| span(bytes, offset + within, size - within);
+            image.load_imports(&read)?;
+            image.load_exports(&read)?;
         }
         Ok(image)
     }
@@ -259,20 +301,14 @@ impl<'a> Image<'a> {
             delay_imports: Vec::new(),
             import_error: None,
             delay_import_error: None,
+            export_name: &[],
+            exports: Vec::new(),
+            export_error: None,
         })
     }
 
     pub fn load_imports(&mut self, read: &ReadRegion<'a>) -> ParseResult<()> {
-        let mut rvas = RvaReader {
-            sections: &self.sections,
-            header_size: self.header_size,
-            read,
-            start: 0,
-            window: RegionBytes {
-                bytes: &[],
-                remaining: 0,
-            },
-        };
+        let mut rvas = RvaReader::new(&self.sections, self.header_size, read);
         let mut remaining = MAX_SYMBOLS;
         if let Some(entry) = self.directories.get(IMPORT_DIRECTORY) {
             match self.read_imports(
@@ -299,6 +335,24 @@ impl<'a> Image<'a> {
         match self.import_error.or(self.delay_import_error) {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    pub fn load_exports(&mut self, read: &ReadRegion<'a>) -> ParseResult<()> {
+        let Some(entry) = self.directories.get(EXPORT_DIRECTORY) else {
+            return Ok(());
+        };
+        let mut rvas = RvaReader::new(&self.sections, self.header_size, read);
+        match read_exports(&mut rvas, u32_at(entry, 0)?, u32_at(entry, 4)?) {
+            Ok((name, exports)) => {
+                self.export_name = name;
+                self.exports = exports;
+                Ok(())
+            }
+            Err(error) => {
+                self.export_error = Some(error);
+                Err(error)
+            }
         }
     }
 
@@ -469,6 +523,77 @@ impl<'a> Image<'a> {
     }
 }
 
+fn read_exports<'a>(
+    rvas: &mut RvaReader<'_, 'a>,
+    rva: u32,
+    size: u32,
+) -> ParseResult<(&'a [u8], Vec<Export<'a>>)> {
+    if rva == 0 && size == 0 {
+        return Ok((&[], Vec::new()));
+    }
+    if rva == 0 || size < EXPORT_DIRECTORY_SIZE as u32 {
+        return Err("bad export table");
+    }
+    let directory = rvas
+        .data_at(rva, EXPORT_DIRECTORY_SIZE)?
+        .bytes
+        .get(..EXPORT_DIRECTORY_SIZE)
+        .ok_or("file is truncated")?;
+    let name_rva = u32_at(directory, 12)?;
+    let base = u32_at(directory, 16)?;
+    let function_count = u32_at(directory, 20)? as usize;
+    let name_count = u32_at(directory, 24)? as usize;
+    let functions = u32_at(directory, 28)?;
+    let names = u32_at(directory, 32)?;
+    let ordinals = u32_at(directory, 36)?;
+    // ordinal é 16 bits, então mais que isso é lixo
+    if function_count > MAX_SYMBOLS {
+        return Err("too many exports");
+    }
+    if name_count > function_count {
+        return Err("bad export table");
+    }
+    let entry = |table: u32, index: usize, size: usize| {
+        table
+            .checked_add((index * size) as u32)
+            .ok_or("bad export table")
+    };
+
+    let name = if name_rva == 0 {
+        &[][..]
+    } else {
+        rvas.name_at(name_rva)?
+    };
+    let mut symbol_names = vec![None; function_count];
+    for index in 0..name_count {
+        let ordinal = rvas.u16_at(entry(ordinals, index, 2)?)? as usize;
+        let name_rva = rvas.u32_at(entry(names, index, 4)?)?;
+        let slot = symbol_names.get_mut(ordinal).ok_or("bad export table")?;
+        *slot = Some(rvas.name_at(name_rva)?);
+    }
+
+    let end = u64::from(rva) + u64::from(size);
+    let mut exports = Vec::new();
+    for (index, name) in symbol_names.into_iter().enumerate() {
+        let target = rvas.u32_at(entry(functions, index, 4)?)?;
+        if target == 0 {
+            continue;
+        }
+        let forward = if (u64::from(rva)..end).contains(&u64::from(target)) {
+            Some(rvas.name_at(target)?)
+        } else {
+            None
+        };
+        exports.push(Export {
+            ordinal: base.checked_add(index as u32).ok_or("bad export table")?,
+            rva: target,
+            name,
+            forward,
+        });
+    }
+    Ok((name, exports))
+}
+
 fn read_sections<'a>(
     table: &'a [u8],
     header_size: usize,
@@ -513,9 +638,9 @@ fn c_string(bytes: &[u8]) -> ParseResult<&[u8]> {
         .iter()
         .take(MAX_NAME_LEN + 1)
         .position(|&byte| byte == 0)
-        .ok_or("import name too long")?;
+        .ok_or("name too long")?;
     if length == 0 {
-        return Err("empty import name");
+        return Err("empty name");
     }
     Ok(&bytes[..length])
 }

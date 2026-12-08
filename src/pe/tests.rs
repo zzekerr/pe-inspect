@@ -1,4 +1,6 @@
-use super::{Format, Image, Import, RegionBytes, RvaReader, Section, DELAY_IMPORT_DIRECTORY};
+use super::{
+    Export, Format, Image, Import, RegionBytes, RvaReader, Section, DELAY_IMPORT_DIRECTORY,
+};
 use std::cell::Cell;
 use std::io::Cursor;
 
@@ -408,4 +410,85 @@ fn bad_imports() {
     assert!(image.imports.is_empty());
     assert_eq!(image.delay_import_error, None);
     assert_eq!(image.delay_imports[0].name, b"USER32.dll");
+}
+
+fn with_exports() -> Vec<u8> {
+    let format = Format::Pe32Plus;
+    let mut bytes = image_bytes(format);
+    bytes.resize(RAW + 0x300, 0);
+    let section = OPTIONAL + format.directory_offset() + (DELAY_IMPORT_DIRECTORY + 1) * 8;
+    put(&mut bytes, section + 16, 0x300_u32.to_le_bytes());
+    put(
+        &mut bytes,
+        OPTIONAL + format.directory_offset(),
+        (RVA + 0x200).to_le_bytes(),
+    );
+    put(
+        &mut bytes,
+        OPTIONAL + format.directory_offset() + 4,
+        0xa0_u32.to_le_bytes(),
+    );
+
+    let directory = RAW + 0x200;
+    put(&mut bytes, directory + 12, (RVA + 0x280).to_le_bytes());
+    put(&mut bytes, directory + 16, 1_u32.to_le_bytes());
+    put(&mut bytes, directory + 20, 3_u32.to_le_bytes());
+    put(&mut bytes, directory + 24, 2_u32.to_le_bytes());
+    put(&mut bytes, directory + 28, (RVA + 0x230).to_le_bytes());
+    put(&mut bytes, directory + 32, (RVA + 0x240).to_le_bytes());
+    put(&mut bytes, directory + 36, (RVA + 0x248).to_le_bytes());
+    put(&mut bytes, RAW + 0x230, 0x1010_u32.to_le_bytes());
+    put(&mut bytes, RAW + 0x234, 0x1020_u32.to_le_bytes());
+    put(&mut bytes, RAW + 0x238, (RVA + 0x290).to_le_bytes());
+    put(&mut bytes, RAW + 0x240, (RVA + 0x28c).to_le_bytes());
+    put(&mut bytes, RAW + 0x244, (RVA + 0x29c).to_le_bytes());
+    put(&mut bytes, RAW + 0x248, 2_u16.to_le_bytes());
+    put(&mut bytes, RAW + 0x24a, 0_u16.to_le_bytes());
+    put(&mut bytes, RAW + 0x280, *b"hello.dll\0");
+    put(&mut bytes, RAW + 0x28c, *b"Bar\0");
+    put(&mut bytes, RAW + 0x290, *b"NTDLL.Baz\0");
+    put(&mut bytes, RAW + 0x29c, *b"Foo\0");
+    bytes
+}
+
+#[test]
+fn exports() {
+    let bytes = with_exports();
+    let image = Image::parse(&bytes, true).unwrap();
+    assert_eq!(image.export_name, b"hello.dll");
+    assert_eq!(
+        image.exports,
+        [
+            Export {
+                ordinal: 1,
+                rva: 0x1010,
+                name: Some(b"Foo"),
+                forward: None,
+            },
+            Export {
+                ordinal: 2,
+                rva: 0x1020,
+                name: None,
+                forward: None,
+            },
+            Export {
+                ordinal: 3,
+                rva: RVA + 0x290,
+                name: Some(b"Bar"),
+                forward: Some(b"NTDLL.Baz"),
+            },
+        ]
+    );
+    assert_eq!(image.imports[0].name, b"KERNEL32.dll");
+}
+
+#[test]
+fn bad_exports() {
+    let mut bytes = with_exports();
+    put(&mut bytes, RAW + 0x248, 3_u16.to_le_bytes());
+    assert_eq!(Image::parse(&bytes, true).unwrap_err(), "bad export table");
+
+    let mut bytes = with_exports();
+    put(&mut bytes, RAW + 0x200 + 20, 0x10001_u32.to_le_bytes());
+    assert_eq!(Image::parse(&bytes, true).unwrap_err(), "too many exports");
 }

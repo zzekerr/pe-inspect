@@ -136,3 +136,18 @@ fn partial_report() {
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert_eq!(stderr.matches(error).count(), 2);
 }
+
+#[cfg(windows)]
+#[test]
+fn exports() {
+    let dll = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join("kernel32.dll");
+    let result = Command::new(EXE).arg("-e").arg(&dll).output().unwrap();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.starts_with("Exports ("));
+    assert!(stdout.contains("\n  KERNEL32.dll\n"));
+    assert!(stdout.contains(" -> NTDLL."));
+}

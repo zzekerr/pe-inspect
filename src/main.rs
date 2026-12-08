@@ -13,10 +13,11 @@ use std::thread;
 
 const USAGE: &str = "Usage: pe-inspect [options] <file> [<file> ...]
 
-  -a, --all        Show headers, sections, and imports (default)
+  -a, --all        Show headers, sections, imports, and exports (default)
   -H, --headers    Show image headers
   -s, --sections   Show the section table
   -i, --imports    Show regular and delay-load imports
+  -e, --exports    Show exported functions
   -j, --jobs <n>   Set the number of workers (1 runs sequentially)
   -h, --help       Show this help
   -V, --version    Show the program version
@@ -39,6 +40,7 @@ struct Report {
     headers: bool,
     sections: bool,
     imports: bool,
+    exports: bool,
 }
 
 impl Report {
@@ -46,6 +48,7 @@ impl Report {
         headers: true,
         sections: true,
         imports: true,
+        exports: true,
     };
 }
 
@@ -97,6 +100,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
             Some("-H" | "--headers") => report.headers = true,
             Some("-s" | "--sections") => report.sections = true,
             Some("-i" | "--imports") => report.imports = true,
+            Some("-e" | "--exports") => report.exports = true,
             Some(flag @ ("-j" | "--jobs")) => {
                 jobs = Some(
                     args.next()
@@ -149,7 +153,7 @@ fn run(command: Command) -> ExitCode {
 // thread só vale a pena com bastante arquivo (medi, tá no README).
 // import é mais lento de ler, então usa thread com menos arquivos
 fn auto_jobs(count: usize, report: Report) -> usize {
-    let limit = match (report.imports, count) {
+    let limit = match (report.imports || report.exports, count) {
         (true, 20..) => 8,
         (true, 8..) | (false, 32..) => 4,
         _ => return 1,
@@ -351,27 +355,36 @@ fn inspect_file(
     let (offset, headers) = read_headers(&mut file, size).map_err(InspectError::Input)?;
     let mut image =
         pe::Image::parse_headers(&headers, offset, size).map_err(InspectError::input)?;
-    let regions = report
-        .imports
+    let regions = (report.imports || report.exports)
         .then(|| FileRegions::new(file, image.sections.len() + 1, REGION_CACHE_LIMIT));
     if let Some(regions) = &regions {
-        let _ = image
-            .load_imports(&|index, offset, len, within| regions.read(index, offset, len, within));
+        let read = |index, offset, len, within| regions.read(index, offset, len, within);
+        if report.imports {
+            let _ = image.load_imports(&read);
+        }
+        if report.exports {
+            let _ = image.load_exports(&read);
+        }
     }
-    let Some(error) = import_errors(&image) else {
+    let Some(error) = table_errors(&image) else {
         return emit(&image).map_err(InspectError::Output);
     };
-    if !report.headers && !report.sections && !has_delay_imports(&image) {
+    let printable = report.headers
+        || report.sections
+        || (report.imports && (image.import_error.is_none() || has_delay_imports(&image)))
+        || (report.exports && image.export_error.is_none());
+    if !printable {
         return Err(InspectError::input(error));
     }
     emit(&image).map_err(InspectError::Output)?;
     Err(InspectError::Partial(error))
 }
 
-fn import_errors(image: &pe::Image<'_>) -> Option<String> {
+fn table_errors(image: &pe::Image<'_>) -> Option<String> {
     let errors: Vec<_> = [
         ("imports", image.import_error),
         ("delay-load imports", image.delay_import_error),
+        ("exports", image.export_error),
     ]
     .into_iter()
     .filter_map(|(table, error)| Some(format!("{table}: {}", error?)))
@@ -484,8 +497,8 @@ fn print_report(out: &mut impl Write, image: &pe::Image<'_>, report: Report) -> 
         }
         print_sections(out, &image.sections)?;
     }
+    let mut gap = report.headers || report.sections;
     if report.imports {
-        let mut gap = report.headers || report.sections;
         if image.import_error.is_none() {
             if gap {
                 writeln!(out)?;
@@ -498,7 +511,14 @@ fn print_report(out: &mut impl Write, image: &pe::Image<'_>, report: Report) -> 
                 writeln!(out)?;
             }
             print_imports(out, "Delay-load imports", &image.delay_imports)?;
+            gap = true;
         }
+    }
+    if report.exports && image.export_error.is_none() {
+        if gap {
+            writeln!(out)?;
+        }
+        print_exports(out, image)?;
     }
     Ok(())
 }
@@ -548,6 +568,32 @@ fn print_imports(out: &mut impl Write, title: &str, imports: &[pe::Dll<'_>]) -> 
                 pe::Import::Ordinal(number) => writeln!(out, "    #{number}")?,
             }
         }
+    }
+    Ok(())
+}
+
+fn print_exports(out: &mut impl Write, image: &pe::Image<'_>) -> io::Result<()> {
+    writeln!(out, "Exports ({})", image.exports.len())?;
+    if image.exports.is_empty() {
+        return Ok(());
+    }
+    if !image.export_name.is_empty() {
+        writeln!(out, "  {}", image.export_name.escape_ascii())?;
+    }
+    writeln!(out, "    {:<8} {:<10} Name", "Ordinal", "RVA")?;
+    for export in &image.exports {
+        write!(out, "    {:<8} ", export.ordinal)?;
+        match export.forward {
+            Some(_) => write!(out, "{:<10}", "")?,
+            None => write!(out, "{:#010x}", export.rva)?,
+        }
+        if let Some(name) = export.name {
+            write!(out, " {}", name.escape_ascii())?;
+        }
+        if let Some(forward) = export.forward {
+            write!(out, " -> {}", forward.escape_ascii())?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
